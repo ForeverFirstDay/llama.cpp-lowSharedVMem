@@ -102,6 +102,11 @@ llama_context::llama_context(
     }
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    if (model.arch == LLM_ARCH_QWEN35) {
+        // the chunked gated delta net path is not supported, process one token per ubatch
+        cparams.n_ubatch = 1;
+    }
+
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
 
@@ -1386,6 +1391,11 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes() const {
+    if (model.arch == LLM_ARCH_QWEN35) {
+        // gated delta net graphs have more nodes than other architectures
+        return std::max<uint32_t>(1024u, 40u*cparams.n_ubatch + 32u*model.n_tensors());
+    }
+
     return std::max<uint32_t>(1024u, 8u*model.n_tensors());
 }
 

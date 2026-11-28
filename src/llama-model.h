@@ -305,6 +305,10 @@ struct llama_layer {
     struct ggml_tensor * ssm_a      = nullptr;
     struct ggml_tensor * ssm_d      = nullptr;
 
+    // gated delta net (qwen3.5)
+    struct ggml_tensor * ssm_beta  = nullptr;
+    struct ggml_tensor * ssm_alpha = nullptr;
+
     // mamba bias
     struct ggml_tensor * ssm_conv1d_b = nullptr;
     struct ggml_tensor * ssm_dt_b     = nullptr;
