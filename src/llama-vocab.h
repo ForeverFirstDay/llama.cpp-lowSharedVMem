@@ -52,6 +52,7 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_MINIMAX_M2      = 41,
     LLAMA_VOCAB_PRE_TYPE_AFMOE           = 42,
     LLAMA_VOCAB_PRE_TYPE_QWEN35          = 43,
+    LLAMA_VOCAB_PRE_TYPE_MINICPM5        = 44,
 };
 
 struct LLM_KV;

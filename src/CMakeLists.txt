@@ -89,6 +89,7 @@ add_library(llama
             models/llama.cpp
             models/mamba.cpp
             models/minicpm3.cpp
+            models/minicpm5-moe.cpp
             models/minimax-m2.cpp
             models/mpt.cpp
             models/nemotron-h.cpp
