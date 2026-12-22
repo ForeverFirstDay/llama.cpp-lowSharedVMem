@@ -94,7 +94,11 @@ vk_context ggml_vk_create_temporary_context(vk_command_pool& p);
 void ggml_vk_command_pool_cleanup(vk_device& device, vk_command_pool& p);
 void ggml_vk_queue_command_pools_cleanup(vk_device& device);
 vk_subbuffer ggml_vk_subbuffer(const ggml_backend_vk_context* ctx, const vk_buffer& buf, size_t offset = 0);
+// Synchronizes buffer accesses between graph nodes. On MTT the fast path only
+// waits for transfer commands in the source stage.
 void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx);
+// Same as ggml_vk_sync_buffers, but also orders commands before a following transfer command.
+void ggml_vk_sync_buffers_transfer(ggml_backend_vk_context* ctx, vk_context& subctx);
 void ggml_vk_set_event(vk_context& ctx, vk::Event& event);
 void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events);
 vk_subbuffer ggml_vk_tensor_subbuffer(const ggml_backend_vk_context * ctx, const ggml_tensor * tensor, bool allow_misalign = false);
@@ -143,10 +147,13 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
 void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in = nullptr);
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
-bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx);
+// Whether MUL_MAT_ID uses the mat-vec path on this device.
+bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tensor * dst);
+bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const struct ggml_cgraph * cgraph, int node_idx);
 // Which shader ggml_vk_mul_mat uses for a MUL_MAT node.
 enum vk_mul_mat_path {
     VK_MUL_MAT_SPLIT_M,        // A is too large for one binding: matmul over blocks of rows
+    VK_MUL_MAT_VEC_SPLIT_M,    // mat-vec over row and column chunks
     VK_MUL_MAT_FWHT,           // A is a Hadamard matrix
     VK_MUL_MAT_VEC_P021,       // mat-vec, 0213-permuted f16 A
     VK_MUL_MAT_VEC_NC,         // mat-vec, non-contiguous f16 A

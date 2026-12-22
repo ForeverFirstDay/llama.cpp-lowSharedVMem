@@ -29,8 +29,12 @@ layout (push_constant) uniform parameter
 #ifdef MUL_MAT_ID
     uint nei0;
     uint ne11;
-    uint expert_i1;
+    uint token_base;
     uint ids_row_offset;
+    uint ids_stride;
+    // Expert slice bounds for split expert weights.
+    uint expert_lo;
+    uint expert_hi;
 #else
     uint base_work_group_y;
     uint ne02;
@@ -49,13 +53,48 @@ layout (push_constant) uniform parameter
 #include "store_hook.glsl"
 
 #ifdef MUL_MAT_ID
+// Pack tokens in grid y on MTT. Other devices keep the single-token layout.
+layout (constant_id = 4) const bool BATCH_TOKENS = false;
+
 uint expert_id;
+uint expert_global_id;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
+
+uint matvec_id_expert_i0() {
+    if (BATCH_TOKENS) {
+        return gl_WorkGroupID.y % p.nei0;
+    }
+    return gl_WorkGroupID.y;
+}
+
+uint matvec_id_token_i1() {
+    if (BATCH_TOKENS) {
+        return p.token_base + gl_WorkGroupID.y / p.nei0;
+    }
+    return p.token_base;
+}
+
+uint matvec_id_ids_index(const uint token_i1, const uint expert_i0) {
+    if (BATCH_TOKENS) {
+        return p.ids_row_offset + token_i1 * p.ids_stride + expert_i0;
+    }
+    return p.ids_row_offset + expert_i0;
+}
+
+// Skip workgroups whose expert id is outside the bound expert slice.
+bool mul_mat_id_window_skip() {
+    const int expert = data_ids[matvec_id_ids_index(matvec_id_token_i1(), matvec_id_expert_i0())];
+    if (expert < 0) {
+        return p.expert_lo != 0;
+    }
+    return uint(expert) < p.expert_lo || uint(expert) >= p.expert_hi;
+}
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #ifdef MUL_MAT_ID
-    const uint expert_i0 = gl_WorkGroupID.y;
+    const uint expert_i0 = matvec_id_expert_i0();
+    const uint token_i1 = matvec_id_token_i1();
 #else
     const uint batch_idx = gl_WorkGroupID.y + p.base_work_group_y;
 #endif
@@ -72,9 +111,11 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
         batch_idx_a = i03 * p.ne02 + i02;
     }
 #else
-    const int expert = data_ids[p.ids_row_offset + expert_i0];
+    const int expert = data_ids[matvec_id_ids_index(token_i1, expert_i0)];
     expert_skip = expert == -1;
-    expert_id   = expert_skip ? 0 : uint(expert); // clamp, so that the offsets below stay in range
+    expert_global_id = expert_skip ? 0 : uint(expert); // clamp, so that the offsets below stay in range
+    // Weight offsets use the slice-local expert index.
+    expert_id = expert_global_id - p.expert_lo;
 #endif
 
     a_offset =
@@ -85,13 +126,13 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #endif
     b_offset =
 #ifdef MUL_MAT_ID
-            (expert_i0 % p.ne11) * p.stride_b + p.expert_i1 * p.batch_stride_b;
+            (expert_i0 % p.ne11) * p.stride_b + token_i1 * p.batch_stride_b;
 #else
             batch_idx * p.batch_stride_b;
 #endif
     d_offset =
 #ifdef MUL_MAT_ID
-            expert_i0 * p.stride_d + p.expert_i1 * p.batch_stride_d;
+            expert_i0 * p.stride_d + token_i1 * p.batch_stride_d;
 #else
             batch_idx * p.batch_stride_d;
 #endif
@@ -102,7 +143,7 @@ layout (constant_id = 1) const uint NUM_ROWS = 1;
 layout (constant_id = 2) const uint NUM_COLS = 1;
 
 #ifdef MUL_MAT_ID
-#define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D) != 0) ? (expert_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? expert_id : 0u))
+#define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D) != 0) ? (expert_global_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? expert_global_id : 0u))
 #else
 #define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? (row) : 0u)
 #endif
@@ -116,14 +157,14 @@ void store_output(const uint j, const uint n, const uint d_offset, const uint fi
     APPLY_WEIGHT_SCALE(value, first_row + n);
 #ifdef MUL_MAT_ID
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-        value += FLOAT_TYPE(FUSE_READ(data_fuse0[expert_id*p.stride_d + first_row + n]));
+        value += FLOAT_TYPE(FUSE_READ(data_fuse0[expert_global_id*p.stride_d + first_row + n]));
     }
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-        const uint expert_i0 = gl_GlobalInvocationID.y;
+        const uint expert_i0 = matvec_id_expert_i0();
         value *= FLOAT_TYPE(FUSE_READ(data_fuse0[expert_i0]));
     }
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-        const uint expert_i0 = gl_GlobalInvocationID.y;
+        const uint expert_i0 = matvec_id_expert_i0();
         value *= FLOAT_TYPE(FUSE_READ(data_fuse1[expert_i0]));
     }
     if (expert_skip) {

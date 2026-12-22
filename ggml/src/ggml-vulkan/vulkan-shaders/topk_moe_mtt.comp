@@ -1,0 +1,152 @@
+#version 450
+
+// MTT top-k MoE kernel using shared memory without subgroup operations.
+
+#include "types.glsl"
+#include "utils.glsl"
+
+#define GATING_FUNC_SOFTMAX 0
+#define GATING_FUNC_SIGMOID 1
+#define GATING_FUNC_SOFTMAX_WEIGHT 2
+#define GATING_FUNC_SQRT_SOFTPLUS 3
+
+layout (push_constant) uniform parameter
+{
+    uint n_rows;
+    uint n_experts_push;
+    uint n_expert_used;
+    float clamp_min;
+    float clamp_max;
+    float norm_bias;
+    uint gating_func;
+    uint has_bias;
+    uint with_norm;
+    float output_scale;
+    float output_bias;
+} p;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer Logits {float logits[];};
+layout (binding = 1, std430) readonly buffer BiasProbs {float bias[];};
+layout (binding = 2, std430) writeonly buffer Weights {float weights[];};
+layout (binding = 3, std430) writeonly buffer Ids {uint ids[];};
+
+const uint N_EXPERTS_MAX = 512;
+const float INFINITY = 1.0 / 0.0;
+
+shared float s_probs[N_EXPERTS_MAX];
+shared float s_sel[N_EXPERTS_MAX];
+shared uint s_ids[N_EXPERTS_MAX];
+shared float s_scale;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= p.n_rows) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationIndex;
+    const uint n_experts = p.n_experts_push;
+    const uint n_used = p.n_expert_used;
+    const uint logits_offset = n_experts * row;
+    const uint weights_offset = n_used * row;
+    const uint ids_offset = n_experts * row;
+
+    // Load logits and apply the pointwise gating function.
+    for (uint e = tid; e < n_experts; e += 128) {
+        const float v = logits[logits_offset + e];
+        float pr = v;
+        if (p.gating_func == GATING_FUNC_SIGMOID) {
+            pr = 1.0f / (1.0f + exp(-v));
+        } else if (p.gating_func == GATING_FUNC_SQRT_SOFTPLUS) {
+            pr = sqrt(v > 20.0f ? v : log1p(exp(v)));
+        }
+        s_probs[e] = pr;
+    }
+    barrier();
+
+    // Softmax modes normalize all expert probabilities before selection.
+    if (p.gating_func == GATING_FUNC_SOFTMAX) {
+        if (tid == 0) {
+            float max_val = -INFINITY;
+            for (uint e = 0; e < n_experts; ++e) {
+                max_val = max(max_val, s_probs[e]);
+            }
+            float sum = 0.0f;
+            for (uint e = 0; e < n_experts; ++e) {
+                const float v = exp(s_probs[e] - max_val);
+                s_probs[e] = v;
+                sum += v;
+            }
+            const float inv_sum = 1.0f / sum;
+            for (uint e = 0; e < n_experts; ++e) {
+                s_probs[e] *= inv_sum;
+            }
+        }
+        barrier();
+    }
+
+    // Selection uses probability plus optional bias when bias is present.
+    for (uint e = tid; e < n_experts; e += 128) {
+        s_sel[e] = p.has_bias != 0 ? s_probs[e] + bias[e] : s_probs[e];
+    }
+    barrier();
+
+    // Rank each expert by the number of better experts, to avoid repeated argmax scans.
+    for (uint e = tid; e < n_experts; e += 128) {
+        const float sel = s_sel[e];
+        uint rank = 0;
+        for (uint j = 0; j < n_experts; ++j) {
+            const float sj = s_sel[j];
+            if (sj > sel || (sj == sel && j < e)) {
+                ++rank;
+            }
+        }
+        if (rank < n_used) {
+            ids[ids_offset + rank] = e;
+            s_ids[rank] = e;
+        }
+    }
+    barrier();
+
+    // Compute the normalization factor or softmax over the selected experts.
+    if (tid == 0) {
+        if (p.gating_func == GATING_FUNC_SOFTMAX_WEIGHT) {
+            float max_val = -INFINITY;
+            for (uint k = 0; k < n_used; ++k) {
+                max_val = max(max_val, s_probs[s_ids[k]]);
+            }
+            float sum = 0.0f;
+            for (uint k = 0; k < n_used; ++k) {
+                const float w = exp(s_probs[s_ids[k]] - max_val);
+                s_sel[k] = w;
+                sum += w;
+            }
+            s_scale = 1.0f / sum;
+        } else if (p.with_norm != 0) {
+            float wt_sum = 0.0f;
+            for (uint k = 0; k < n_used; ++k) {
+                wt_sum += s_probs[s_ids[k]];
+            }
+            wt_sum = clamp(wt_sum, p.clamp_min, p.clamp_max) + p.norm_bias;
+            s_scale = 1.0f / wt_sum;
+        } else {
+            s_scale = 1.0f;
+        }
+    }
+    barrier();
+
+    // Write the scaled routing weights.
+    if (p.gating_func == GATING_FUNC_SOFTMAX_WEIGHT) {
+        for (uint k = tid; k < n_used; k += 128) {
+            const float w = s_sel[k] * s_scale;
+            weights[weights_offset + k] = p.output_scale * w + p.output_bias;
+        }
+    } else {
+        for (uint k = tid; k < n_used; k += 128) {
+            const float w = s_probs[s_ids[k]] * s_scale;
+            weights[weights_offset + k] = p.output_scale * w + p.output_bias;
+        }
+    }
+}

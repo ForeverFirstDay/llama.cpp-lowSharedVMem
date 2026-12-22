@@ -487,7 +487,8 @@ static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_cont
             }
         }
 
-        ggml_vk_sync_buffers(ctx, subctx);
+        // Order prior compute before the copy.
+        ggml_vk_sync_buffers_transfer(ctx, subctx);
         subctx->s->buffer->buf.copyBuffer(buf->buffer, dst->buffer, slices);
         return;
     }
@@ -502,7 +503,8 @@ static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_cont
     ggml_vk_ensure_sync_staging_buffer(ctx->device, copy_size);
     VkBufferCopy buf_copy{ 0, offset, copy_size };
 
-    ggml_vk_sync_buffers(ctx, subctx);
+    // Order prior compute before the copy.
+    ggml_vk_sync_buffers_transfer(ctx, subctx);
     vkCmdCopyBuffer(subctx->s->buffer->buf, (VkBuffer)staging->buffer, (VkBuffer)dst->buffer, 1, &buf_copy);
 
     for (uint64_t i3 = 0; i3 < ne3; i3++) {
@@ -551,7 +553,8 @@ bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t off
             }
         }
 
-        ggml_vk_sync_buffers(nullptr, subctx);
+        // Order prior compute before the copy.
+        ggml_vk_sync_buffers_transfer(nullptr, subctx);
         subctx->s->buffer->buf.copyBuffer(buf->buffer, dst->buffer, slices);
         return true;
     }
@@ -582,7 +585,8 @@ bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t off
         }
     }
 
-    ggml_vk_sync_buffers(nullptr, subctx);
+    // Order prior compute before the copy.
+    ggml_vk_sync_buffers_transfer(nullptr, subctx);
     subctx->s->buffer->buf.copyBuffer(staging_buffer->buffer, dst->buffer, slices);
 
     if (width == spitch) {
@@ -658,7 +662,8 @@ bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offs
 
     if (buf != nullptr) {
         // Memory is pinned, use as staging buffer
-        ggml_vk_sync_buffers(nullptr, subctx);
+        // Order prior compute before the copy.
+        ggml_vk_sync_buffers_transfer(nullptr, subctx);
         subctx->s->buffer->buf.copyBuffer(src->buffer, buf->buffer, slices);
 
         return true;
@@ -690,7 +695,8 @@ bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offs
         }
     }
 
-    ggml_vk_sync_buffers(nullptr, subctx);
+    // Order prior compute before the copy.
+    ggml_vk_sync_buffers_transfer(nullptr, subctx);
     subctx->s->buffer->buf.copyBuffer(src->buffer, staging_buffer->buffer, staging_slices);
 
     if (width == dpitch) {
@@ -851,7 +857,8 @@ static size_t ggml_vk_staging_size_n(const vk_device & device, const std::vector
 // returns number of regions recorded, stops when staging is full
 size_t ggml_vk_buffer_write_n_async(vk_context& subctx, const vk_buffer_region * regions, size_t n, vk_buffer * staging, size_t * staging_offset) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_n_async(" << n << ")");
-    ggml_vk_sync_buffers(nullptr, subctx);
+    // Order prior compute before the copy.
+    ggml_vk_sync_buffers_transfer(nullptr, subctx);
 
     size_t i = 0;
     for (; i < n; i++) {
@@ -880,7 +887,8 @@ size_t ggml_vk_buffer_write_n_async(vk_context& subctx, const vk_buffer_region *
 // returns number of regions recorded, stops when staging is full
 size_t ggml_vk_buffer_read_n_async(vk_context& subctx, const vk_buffer_region * regions, size_t n, vk_buffer * staging, size_t * staging_offset) {
     VK_LOG_DEBUG("ggml_vk_buffer_read_n_async(" << n << ")");
-    ggml_vk_sync_buffers(nullptr, subctx);
+    // Order prior compute before the copy.
+    ggml_vk_sync_buffers_transfer(nullptr, subctx);
 
     size_t i = 0;
     for (; i < n; i++) {
@@ -908,7 +916,8 @@ size_t ggml_vk_buffer_read_n_async(vk_context& subctx, const vk_buffer_region * 
 
 void ggml_vk_buffer_copy_n_async(vk_context& subctx, const vk_buffer_copy_region * regions, size_t n) {
     VK_LOG_DEBUG("ggml_vk_buffer_copy_n_async(" << n << ")");
-    ggml_vk_sync_buffers(nullptr, subctx);
+    // Order prior compute before the copy.
+    ggml_vk_sync_buffers_transfer(nullptr, subctx);
 
     for (size_t i = 0; i < n; i++) {
         const vk_buffer_copy_region & r = regions[i];

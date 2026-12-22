@@ -525,7 +525,8 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
         const size_t toffs = vk_tensor_offset(t) + t->view_offs;
 
         vk_context c = ggml_vk_get_compute_ctx(ctx);
-        ggml_vk_sync_buffers(ctx, c);
+        // Order prior compute before the upload fill or copy.
+        ggml_vk_sync_buffers_transfer(ctx, c);
         if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
             c->s->buffer->buf.fillBuffer(hbuf->buffer, slot_offs, GGML_PAD(slot_size, 4), 0);
             c->s->buffer->buf.fillBuffer(tbuf->buffer, toffs, nbytes, 0);

@@ -452,6 +452,9 @@ struct vk_queue {
     vk::PipelineStageFlags stage_flags;
 
     bool transfer_only;
+
+    // MTT barriers are slow when the destination stage includes transfer
+    bool fast_barrier = false;
 };
 
 static constexpr uint32_t mul_mat_vec_max_cols = 8;

@@ -92,6 +92,9 @@ layout (push_constant) uniform parameter
     uint row_ids_offset;
     uint scale_per_expert;
     uint scale_ne0;
+    // Expert slice bounds for split expert weights.
+    uint expert_lo;
+    uint expert_hi;
 #ifdef DATA_B_F8_E4M3
     uint stride_a_k;
     uint stride_scale;
@@ -395,6 +398,10 @@ void main() {
         return;
     }
     const uint expert_idx = data_row_map[1 + 2 * tile_idx];
+    // Skip tiles outside the bound expert slice.
+    if (expert_idx < p.expert_lo || expert_idx >= p.expert_hi) {
+        return;
+    }
 #if defined(DATA_D_BF16)
     scale_expert_idx = expert_idx;
 #endif
@@ -512,7 +519,8 @@ void main() {
 #endif
 
 #ifdef MUL_MAT_ID
-    uint pos_a = expert_idx * (p.batch_stride_a / qk);
+    // Offset from the start of the bound expert slice.
+    uint pos_a = (expert_idx - p.expert_lo) * (p.batch_stride_a / qk);
     uint pos_b = 0;
 #else
 #ifdef DATA_B_F8_E4M3
