@@ -427,19 +427,43 @@ void main() {
     }
 #endif
 
+    // Some quant types load more rows per step than the small BK=16 tiles have.
+    const bool guard_a = loadstride_a > BM;
+    const bool guard_b = loadstride_b > BN;
+
     for (uint block = start_k; block < end_k; block += BK) {
-        [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
-            load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
+        if (guard_a) {
+            [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
+                if (loadc_a + l < BM) {
+                    load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
+                }
+            }
+        } else {
+            [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
+                load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
+            }
         }
         #ifdef MUL_MAT_ID
         if (gl_LocalInvocationID.x < required_work_items) {
         #endif
-        [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
+        if (guard_b) {
+            [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
+                if (loadc_b + l < BN) {
 #if !defined(MUL_MAT_ID)
-            load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN + loadc_b + l, block, end_k);
+                    load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN + loadc_b + l, block, end_k);
 #else
-            load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);
+                    load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);
 #endif
+                }
+            }
+        } else {
+            [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
+#if !defined(MUL_MAT_ID)
+                load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN + loadc_b + l, block, end_k);
+#else
+                load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);
+#endif
+            }
         }
         #ifdef MUL_MAT_ID
         }

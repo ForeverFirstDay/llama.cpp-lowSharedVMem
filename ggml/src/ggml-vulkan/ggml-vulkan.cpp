@@ -2003,7 +2003,10 @@ static uint32_t ggml_vk_matvec_block_size(const vk_device& device, ggml_type typ
         return block_size;
     }
     const uint32_t min_block = rm == SHADER_REDUCTION_MODE_HYBRID ? std::max(subgroup_size, 16u) : 16u;
-    const uint32_t max_shmem = device->properties.limits.maxComputeSharedMemorySize;
+    // MTT returns wrong results or hangs above 8 KiB of static shared memory
+    const uint32_t max_shmem = device->vendor_id == VK_VENDOR_ID_MOORE_THREADS
+        ? std::min<uint32_t>(device->properties.limits.maxComputeSharedMemorySize, 8192u)
+        : device->properties.limits.maxComputeSharedMemorySize;
     while (block_size > min_block &&
            ggml_vk_matvec_shmem_size(type, q8_1, ocp_fp4, num_cols, num_rows, block_size, rm) > max_shmem) {
         block_size /= 2;
@@ -2136,6 +2139,23 @@ static uint32_t ggml_vk_matmul_shader_bk(const std::vector<uint32_t>& warptile, 
         return 32;
     }
     return warptile[3];
+}
+
+// MTT quant types whose matmul loader expects 32-element K blocks.
+static bool ggml_vk_mtt_needs_bk32(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
+            return true;
+        default:
+            return false;
+    }
 }
 
 static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
@@ -2837,12 +2857,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             m_warptile     = { 64, 64, 64, 16, 64, 64, 1, tm_l, tn_l, tk_l, 64 };
             m_warptile_mmq = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
         } else if (device->vendor_id == VK_VENDOR_ID_MOORE_THREADS) {
-            // One subgroup per workgroup and at most 8 KiB of shared memory.
+            // One subgroup per workgroup. MTT reports 16 KiB of shared memory, but
+            // matmul slows down above 4 KiB. BK=16 keeps the 32x64 tile at 3.5 KiB.
             const uint32_t ws = device->subgroup_size;
             l_warptile = m_warptile = { ws, 32, 64, 16, 32, 64, 2, 2, 2, 1, ws };
-            l_warptile_mmq = m_warptile_mmq = { ws, 32, 64, 32, 32, 64, 2, 2, 2, 1, ws };
+            l_warptile_mmq = m_warptile_mmq = { ws, 32, 64, 16, 32, 64, 2, 2, 2, 1, ws };
             l_warptile_id = m_warptile_id = { ws, 32, 64, 16, 32, 64, 2, 2, 2, 1, ws };
-            l_warptile_mmqid = m_warptile_mmqid = { ws, 32, 64, 32, 32, 64, 2, 2, 2, 1, ws };
+            l_warptile_mmqid = m_warptile_mmqid = { ws, 32, 64, 16, 32, 64, 2, 2, 2, 1, ws };
         }
 
         l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
@@ -3381,7 +3402,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             enabled[2] = is_id ? device->mul_mat_id_l[type] : device->mul_mat_l[type];
         }
         for (size_t i = 0; i < configs.size(); i++) {
-            if (configs[i].narrow_n_max != 0 || (i < 3 && enabled[i])) result.push_back(configs[i]);
+            if (configs[i].narrow_n_max != 0 || (i < 3 && enabled[i])) {
+                vk_tile_config tc = configs[i];
+                // These quant loaders use 32-element K blocks; keep their tile at BK=32.
+                if (device->vendor_id == VK_VENDOR_ID_MOORE_THREADS && !is_int &&
+                    ggml_vk_mtt_needs_bk32(type)) {
+                    tc.warptile[3] = 32;
+                }
+                result.push_back(tc);
+            }
         }
         return result;
     };
@@ -8134,6 +8163,10 @@ static bool ggml_vk_prec_allows_f16acc(ggml_prec prec) {
 }
 
 static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec acc_prec) {
+    // MTT f16 accumulation is much slower than f32 accumulation.
+    if (ctx->device->vendor_id == VK_VENDOR_ID_MOORE_THREADS) {
+        return false;
+    }
     if (src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_BF16) return false;
     if (src1_type == GGML_TYPE_Q8_1 || src1_type == GGML_TYPE_F8_E4M3) return false;
     const bool prec_allows_f16 = ggml_vk_prec_allows_f16acc(acc_prec);
@@ -10048,9 +10081,9 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const 
                             (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16) &&
                             ggml_is_contiguous(dst) &&
                             dst->src[2] == nullptr && ctx->num_additional_fused_ops == 0 && ctx->epilogue == nullptr;
-    // MTT quant matmul is slow for small N; use chunked mat-vec instead
+    // MTT quant matmul is slower than chunked mat-vec for N <= 32.
     const bool mtt_vec_cols = ctx->device->vendor_id == VK_VENDOR_ID_MOORE_THREADS &&
-                              vec_matrix && dst->ne[1] > max_vec_cols && dst->ne[1] <= 512;
+                              vec_matrix && dst->ne[1] > max_vec_cols && dst->ne[1] <= 32;
     if (dst->type == GGML_TYPE_F32 && oversized && ggml_is_matrix(dst)) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_MOORE_THREADS && vec_matrix &&
             (dst->ne[1] <= max_vec_cols || mtt_vec_cols)) {
@@ -11356,8 +11389,8 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * ids = dst->src[2];
-    // MTT quant matmul is slow for small N; use the mat-vec kernel per token
-    const int64_t max_tokens = device->vendor_id == VK_VENDOR_ID_MOORE_THREADS ? 512 : 8;
+    // MTT quant matmul is slower than the mat-vec kernel for N <= 32.
+    const int64_t max_tokens = device->vendor_id == VK_VENDOR_ID_MOORE_THREADS ? 32 : 8;
     return ids->ne[1] <= max_tokens && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
 }
 
