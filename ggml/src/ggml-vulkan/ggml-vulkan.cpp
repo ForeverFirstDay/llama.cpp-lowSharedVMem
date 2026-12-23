@@ -19245,6 +19245,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         batch_flops = 0;
         if (submit_count < 3) {
             flops_per_submit *= 2;
+            // MTT firmware aborts a submission that runs into its watchdog timeout.
+            if (ctx->device->vendor_id == VK_VENDOR_ID_MOORE_THREADS) {
+                flops_per_submit = std::min(flops_per_submit, flops_cap);
+            }
         }
         submit_count++;
     };
