@@ -2159,8 +2159,8 @@ static bool ggml_vk_mtt_needs_bk32(ggml_type type) {
 }
 
 static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
-    // MTT returns wrong results with multi-warp matmul tiles
-    if (device->vendor_id == VK_VENDOR_ID_MOORE_THREADS && warptile[0] != warptile[10]) {
+    // MTT matmul tiles must fit one subgroup
+    if (device->vendor_id == VK_VENDOR_ID_MOORE_THREADS && warptile[0] > device->subgroup_size) {
         return false;
     }
 
@@ -2857,13 +2857,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             m_warptile     = { 64, 64, 64, 16, 64, 64, 1, tm_l, tn_l, tk_l, 64 };
             m_warptile_mmq = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
         } else if (device->vendor_id == VK_VENDOR_ID_MOORE_THREADS) {
-            // One subgroup per workgroup. MTT reports 16 KiB of shared memory, but
-            // matmul slows down above 4 KiB. BK=16 keeps the 32x64 tile at 3.5 KiB.
+            // MTT reports 16 KiB of shared memory, but matmul slows down above 4 KiB.
+            // The 32x64 BK=8 tile uses 1.9 KiB (2.2 KiB for MUL_MAT_ID) and four 32-lane logical warps.
             const uint32_t ws = device->subgroup_size;
             l_warptile = m_warptile = { ws, 32, 64, 16, 32, 64, 2, 2, 2, 1, ws };
-            l_warptile_mmq = m_warptile_mmq = { ws, 32, 64, 16, 32, 64, 2, 2, 2, 1, ws };
+            l_warptile_mmq = m_warptile_mmq = { 128, 32, 64, 8, 16, 32, 2, 2, 2, 1, 32 };
             l_warptile_id = m_warptile_id = { ws, 32, 64, 16, 32, 64, 2, 2, 2, 1, ws };
-            l_warptile_mmqid = m_warptile_mmqid = { ws, 32, 64, 16, 32, 64, 2, 2, 2, 1, ws };
+            l_warptile_mmqid = m_warptile_mmqid = { 128, 32, 64, 8, 16, 32, 2, 2, 2, 1, 32 };
         }
 
         l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
@@ -4195,8 +4195,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         rm_stdq = 2;
         rm_stdq_int = 2;
     } else if (device->vendor_id == VK_VENDOR_ID_MOORE_THREADS) {
-        // One weight row per workgroup is faster on MTT.
-        rm_kq = 1;
+        // Four rows per workgroup share the activation loads on MTT.
+        rm_kq = 4;
     }
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
@@ -4207,7 +4207,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
         return is_rdna3_or_4 ? 4u : rows;
     };
-    // Keep the default IQ row count on MTT, where rm_kq is 1.
+    // Keep the default IQ row count on MTT.
     uint32_t rm_iq = device->vendor_id == VK_VENDOR_ID_MOORE_THREADS ? 4u : 2 * rm_kq;
 
     const bool use_subgroups = device->subgroup_arithmetic;
@@ -11704,6 +11704,37 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const ggml_type k_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
     const ggml_type v_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : v->type;
 
+    // MTT firmware aborts a work item that runs into its watchdog timeout.
+    // Split long-context scalar prefill into query row chunks, each recorded
+    // in its own submission, and shift the Q, output and mask descriptors.
+    uint32_t mtt_fa_chunk = 0;
+    if (ctx->device->vendor_id == VK_VENDOR_ID_MOORE_THREADS &&
+        N > 8 && !bias_indexed && !sinks && !bias_idxs && neq3 == 1 &&
+        (!kv_rows || (kv_rows->ne[1] == 1 && kv_rows->ne[0] == KV)) &&
+        (!mask || (mask->ne[0] == KV && mask->ne[1] == N && mask->ne[2] == 1 && mask->ne[3] == 1))) {
+        // Keep split_k == 1 so the chunk branch can reuse the plain dispatch.
+        const uint32_t mtt_cores = ctx->device->shader_core_count ? ctx->device->shader_core_count : 16;
+        if ((uint64_t) CEIL_DIV(N, 4) * workgroups_y * workgroups_z >= 2 * (uint64_t) mtt_cores) {
+            // Calibrated on MTT S80: one query token times one KV row costs about
+            // 9 ps for 32 query heads and 128 head dim. Keep each submission near
+            // 1 s, below the firmware timeout.
+            const uint64_t budget = 100000000000ull /
+                std::max<uint64_t>(1, (uint64_t) neq2 * (uint64_t) (HSK + HSV));
+            uint64_t max_chunk = budget / std::max<uint32_t>(KV, 1);
+            max_chunk = std::min<uint64_t>(max_chunk, (uint64_t) N);
+            // Scalar tiles hold 4 rows on MTT; keep chunks row aligned.
+            max_chunk = max_chunk >= 4 ? (max_chunk & ~3ull) : 4;
+            if (max_chunk < (uint64_t) N) {
+                // Balance chunk sizes so the last chunk does not run with few tiles.
+                const uint64_t n_chunks = CEIL_DIV((uint64_t) N, max_chunk);
+                uint64_t chunk = CEIL_DIV((uint64_t) N, n_chunks);
+                chunk = (chunk + 3) & ~3ull;
+                mtt_fa_chunk = (uint32_t) std::min(chunk, max_chunk);
+            }
+        }
+    }
+    const uint32_t fa_tuning_rows = mtt_fa_chunk ? mtt_fa_chunk : N;
+
     // N=32 avoids the cm1 prefill block_rows doubling
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
@@ -11716,6 +11747,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         while (qk_ratio % gqa_group != 0) {
             --gqa_group;
         }
+    }
+    if (ctx->device->vendor_id == VK_VENDOR_ID_MOORE_THREADS && N == 1) {
+        // One head per workgroup gives more workgroups and avoids the split-K reduction on MTT decode.
+        gqa_group = 1;
     }
 
     if (N <= 8 && gqa_group > 1 &&
@@ -11730,7 +11765,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     if (gqa_ratio == 1) {
-        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, fa_tuning_rows, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
     }
 
     float scale         = 1.0f;
@@ -11757,7 +11792,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
                (t->nb[1] | t->nb[2] | t->nb[3]) % (4 * sizeof(ggml_fp16_t)) == 0;
     };
-    const bool use_sparse = !kv_rows && !disable_sparse && n_kv_max > 0 && mask &&
+    const bool use_sparse = !kv_rows && !mtt_fa_chunk && !disable_sparse && n_kv_max > 0 && mask &&
                             max_bias == 0.0f && logit_softcap == 0.0f &&
                             (tuning_params.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
                             nem0 == KV &&
@@ -11975,7 +12010,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (!xe_fa_opt) {
         assert(pipeline);
         // Compile early to initialize wg_denoms.
-        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        const uint32_t fa_dispatches = mtt_fa_chunk ? (uint32_t) CEIL_DIV((uint64_t) N, mtt_fa_chunk) : 1;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, fa_dispatches);
     }
 
     uint32_t split_kv = KV;
@@ -12321,6 +12357,48 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                     {split_k_buf, sinks_buf, dst_buf},
                                     pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
         ctx->prealloc_split_k_need_sync = true;
+    } else if (mtt_fa_chunk) {
+        GGML_ASSERT(split_k == 1 && gqa_ratio == 1 && !use_sparse);
+        const uint64_t n_total = (uint64_t) N;
+        const uint64_t dst_row_stride = nb2;
+        const uint64_t mask_row_stride = mask ? mask->nb[1] : 0;
+        bool first_chunk = true;
+        for (uint64_t t0 = 0; t0 < n_total; t0 += mtt_fa_chunk) {
+            if (!first_chunk) {
+                // End the previous command buffer so the firmware timeout is per chunk submission.
+                ggml_vk_ctx_begin(ctx->device, subctx, ctx->active_capture_graph == nullptr);
+            }
+            first_chunk = false;
+            const uint32_t nc = (uint32_t) std::min<uint64_t>(mtt_fa_chunk, n_total - t0);
+            vk_subbuffer q_c = q_buf;
+            const uint64_t q_shift = t0 * nbq1;
+            GGML_ASSERT(q_shift < q_c.size);
+            q_c.offset += q_shift;
+            q_c.size -= q_shift;
+            const uint64_t q_end = (uint64_t)(neq2 - 1) * nbq2 +
+                                   (uint64_t)(nc - 1) * nbq1 + (uint64_t)HSK * sizeof(float);
+            q_c.size = std::min(q_c.size, q_end);
+            vk_subbuffer dst_c = dst_buf;
+            const uint64_t d_shift = t0 * dst_row_stride;
+            GGML_ASSERT(d_shift < dst_c.size);
+            dst_c.offset += d_shift;
+            dst_c.size = std::min<uint64_t>(dst_c.size - d_shift, (uint64_t)nc * dst_row_stride);
+            vk_subbuffer mask_c = mask_buf;
+            if (mask) {
+                const uint64_t m_shift = t0 * mask_row_stride;
+                GGML_ASSERT(m_shift < mask_c.size);
+                mask_c.offset += m_shift;
+                mask_c.size = std::min<uint64_t>(mask_c.size - m_shift, (uint64_t)nc * mask_row_stride);
+            }
+            vk_flash_attn_push_constants pc_c = pc;
+            pc_c.N = nc;
+            if (mask) {
+                pc_c.nem1 = nc;
+            }
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                        {q_c, k_buf, v_buf, mask_c, sinks_buf, dst_c, mask_opt_buf, indices_buf, bias_buf, bias_idxs_buf},
+                                        pc_c, { nc, workgroups_y, workgroups_z });
+        }
     } else {
         if (gqa_ratio > 1) {
             // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
