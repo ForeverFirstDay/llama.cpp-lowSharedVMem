@@ -4198,8 +4198,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         rm_stdq = 2;
         rm_stdq_int = 2;
     } else if (device->vendor_id == VK_VENDOR_ID_MOORE_THREADS) {
-        // Four rows per workgroup share the activation loads on MTT.
-        rm_kq = 4;
+        // Two rows per workgroup keep the mat-vec registers small on MTT.
+        rm_kq = 2;
     }
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
