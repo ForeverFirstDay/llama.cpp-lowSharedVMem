@@ -1527,6 +1527,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         if (cols_per_iter >= 16 && result.block_cols > cols_per_iter) {
             // block_cols must not exceed the columns handled in one iteration
             result.block_cols = cols_per_iter;
+        } else if (n_kv >= 4096 && cols_per_iter <= 16 && result.block_cols > 16) {
+            // Smaller KV column tiles reduce register pressure on MTT.
+            result.block_cols = 16;
         }
         result.block_rows = std::max(result.row_split, std::min(result.block_rows, 4u));
         if (mtt_bf16_large) {
@@ -12048,6 +12051,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {
             split_k = shader_core_count * 2 / total_wgs_no_split;
+        }
+        if (ctx->device->vendor_id == VK_VENDOR_ID_MOORE_THREADS && N == 1 && KV >= 4096) {
+            // More KV splits fill the cores for long-context MTT decode.
+            split_k = std::max<uint32_t>(split_k, 4u);
         }
     }
 
