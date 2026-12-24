@@ -1,0 +1,23 @@
+#version 450
+
+// MTT GQA decode pass 3: sum per-split output tiles.
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer O { float data_o[]; };
+layout(binding = 1) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint n_head;
+    uint k_num;
+} p;
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint d = gl_LocalInvocationIndex;
+    float sum = 0.0;
+    for (uint k = 0u; k < p.k_num; ++k) {
+        sum += data_o[(head * p.k_num + k) * 128u + d];
+    }
+    data_d[head * 128u + d] = sum;
+}

@@ -4569,6 +4569,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size, 8}, 1, true);
 
+    if (device->vendor_id == VK_VENDOR_ID_MOORE_THREADS && device->fp16) {
+        // MTT GQA decode kernels share K/V loads across query heads.
+        ggml_vk_create_pipeline(device, device->pipeline_fa_mtt_scores,   "fa_mtt_gqa_scores",   fa_mtt_gqa_scores_len,   fa_mtt_gqa_scores_data,   "main", 4, sizeof(vk_fa_mtt_gqa_scores_push_constants), {1, 1, 1}, {}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_mtt_stats,    "fa_mtt_gqa_stats",    fa_mtt_gqa_stats_len,    fa_mtt_gqa_stats_data,    "main", 2, sizeof(vk_fa_mtt_gqa_stats_push_constants),  {1, 1, 1}, {}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_mtt_out,      "fa_mtt_gqa_out",      fa_mtt_gqa_out_len,      fa_mtt_gqa_out_data,      "main", 4, sizeof(vk_fa_mtt_gqa_out_push_constants),    {1, 1, 1}, {}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_mtt_finalize, "fa_mtt_gqa_finalize", fa_mtt_gqa_finalize_len, fa_mtt_gqa_finalize_data, "main", 2, sizeof(vk_fa_mtt_gqa_finalize_push_constants), {1, 1, 1}, {}, 1, true);
+    }
+
 #if defined(VK_KHR_cooperative_matrix)
     if (device->xe_fa_support) {
         uint32_t shmem_sz = (uint32_t)device->properties.limits.maxComputeSharedMemorySize;
@@ -12161,6 +12169,112 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // the mask opt bits and the sparse index list overwrite a matmul input converted into prealloc_y
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used = nullptr;
+    }
+
+    {
+        // Two-pass MTT decode: score all query heads, then accumulate V with shared loads.
+        const bool mtt_gqa_ok =
+            ctx->device->vendor_id == VK_VENDOR_ID_MOORE_THREADS &&
+            ctx->device->fp16 &&
+            ctx->device->subgroup_size >= 16 &&
+            ctx->device->pipeline_fa_mtt_scores != nullptr &&
+            N == 1 && neq3 == 1 && nek3 == 1 && nev3 == 1 &&
+            HSK == 128 && HSV == 128 &&
+            q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+            dst->type == GGML_TYPE_F32 &&
+            !sinks && !bias && !bias_idxs && !kv_rows &&
+            !use_sparse && !use_dequant_kv &&
+            max_bias == 0.0f && logit_softcap == 0.0f &&
+            nem2 <= 1 && nem3 <= 1 &&
+            (mask == nullptr || (mask->type == GGML_TYPE_F16 && mask->ne[0] == (int64_t) KV &&
+                                 mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+                                 mask->nb[0] == sizeof(ggml_fp16_t))) &&
+            qk_ratio == 16 && nek2 == nev2 && qk_ratio * nek2 == neq2 &&
+            dst->nb[0] == sizeof(float) && dst->nb[1] == (size_t) HSV * sizeof(float) &&
+            (nbq2 % (4 * sizeof(float)) == 0) &&
+            (nbk1 % 8 == 0 && nbk2 % 8 == 0 && nbv1 % 8 == 0 && nbv2 % 8 == 0) &&
+            KV >= 4096;
+
+        if (mtt_gqa_ok) {
+            const uint32_t n_head = (uint32_t) neq2;
+            const uint32_t kvheads = (uint32_t) nek2;
+            const uint32_t head_groups = n_head / 8u;
+            const uint32_t scores_split_target = CEIL_DIV(128u, head_groups);
+            const uint32_t scores_split_kv = ROUNDUP_POW2(CEIL_DIV((uint32_t) KV, scores_split_target), 32u);
+            const uint32_t scores_split_k  = CEIL_DIV((uint32_t) KV, scores_split_kv);
+            const uint32_t out_split_target = CEIL_DIV(128u, kvheads);
+            const uint32_t out_split_kv = ROUNDUP_POW2(CEIL_DIV((uint32_t) KV, out_split_target), 32u);
+            const uint32_t out_split_k  = CEIL_DIV((uint32_t) KV, out_split_kv);
+            const uint64_t scores_size  = (uint64_t) n_head * (uint64_t) KV * sizeof(float);
+            const uint64_t stats_off    = ROUNDUP_POW2(scores_size, 256u);
+            const uint64_t stats_size   = (uint64_t) n_head * 2u * sizeof(float);
+            const uint64_t partial_off  = ROUNDUP_POW2(stats_off + stats_size, 256u);
+            const uint64_t partial_size = (uint64_t) n_head * out_split_k * HSV * sizeof(float);
+            const uint64_t scratch_size = partial_off + partial_size;
+
+            if (scratch_size <= ctx->device->properties.limits.maxStorageBufferRange) {
+                ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_mtt_scores, 1);
+                ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_mtt_stats, 1);
+                ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_mtt_out, 1);
+                ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_mtt_finalize, 1);
+
+                if (ctx->prealloc_size_y < scratch_size) {
+                    ctx->prealloc_size_y = scratch_size;
+                    ggml_vk_preallocate_buffers(ctx, subctx);
+                }
+                if (ctx->prealloc_y_need_sync) {
+                    ggml_vk_sync_buffers(ctx, subctx);
+                    ctx->prealloc_y_need_sync = false;
+                }
+                ctx->prealloc_y_last_pipeline_used = nullptr;
+                ctx->prealloc_y_last_tensor_used = nullptr;
+
+                const vk_subbuffer scores_buf  = { ctx->prealloc_y, 0, scores_size };
+                const vk_subbuffer stats_buf   = { ctx->prealloc_y, stats_off, stats_size };
+                const vk_subbuffer partial_buf = { ctx->prealloc_y, partial_off, partial_size };
+
+                const vk_fa_mtt_gqa_scores_push_constants pc_scores = {
+                    (uint32_t) KV,
+                    scores_split_kv,
+                    qk_ratio,
+                    (uint32_t) (nbq2 / sizeof(float)),
+                    (uint32_t) (nbk1 / 8),
+                    (uint32_t) (nbk2 / 8),
+                    mask != nullptr ? 1u : 0u,
+                    scale * 1.4426950408889634f,
+                };
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_mtt_scores,
+                                          { q_buf, k_buf, mask_buf, scores_buf }, pc_scores,
+                                          { scores_split_k, head_groups, 1u });
+                ggml_vk_sync_buffers(ctx, subctx);
+
+                const vk_fa_mtt_gqa_stats_push_constants pc_stats = { (uint32_t) KV };
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_mtt_stats,
+                                          { scores_buf, stats_buf }, pc_stats,
+                                          { n_head, 1u, 1u });
+                ggml_vk_sync_buffers(ctx, subctx);
+
+                const vk_fa_mtt_gqa_out_push_constants pc_out = {
+                    (uint32_t) KV,
+                    out_split_kv,
+                    out_split_k,
+                    qk_ratio,
+                    (uint32_t) (nbv1 / 8),
+                    (uint32_t) (nbv2 / 8),
+                };
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_mtt_out,
+                                          { scores_buf, v_buf, stats_buf, partial_buf }, pc_out,
+                                          { out_split_k, kvheads, 1u });
+                ggml_vk_sync_buffers(ctx, subctx);
+
+                const vk_fa_mtt_gqa_finalize_push_constants pc_fin = { n_head, out_split_k };
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_mtt_finalize,
+                                          { partial_buf, dst_buf }, pc_fin,
+                                          { n_head, 1u, 1u });
+                ctx->prealloc_y_need_sync = true;
+                return;
+            }
+        }
     }
 
     if (use_dequant_kv) {

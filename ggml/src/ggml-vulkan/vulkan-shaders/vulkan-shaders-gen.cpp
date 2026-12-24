@@ -449,6 +449,12 @@ void process_shaders() {
         }
     }
 
+    // Dedicated MTT GQA decode kernels (F16 K/V, head size 128).
+    string_to_spv("fa_mtt_gqa_scores", "fa_mtt_gqa_scores.comp", {}, true);
+    string_to_spv("fa_mtt_gqa_stats",  "fa_mtt_gqa_stats.comp",  {}, true);
+    string_to_spv("fa_mtt_gqa_out",    "fa_mtt_gqa_out.comp",    {}, true);
+    string_to_spv("fa_mtt_gqa_finalize", "fa_mtt_gqa_finalize.comp", {}, true);
+
     const std::map<std::string, std::string> fa_bf16_dict = {
         {"FLOAT_TYPE",   "bfloat16_t"},
         {"FLOAT_TYPEV2", "bf16vec2"},

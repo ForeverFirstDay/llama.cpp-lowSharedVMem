@@ -1,0 +1,92 @@
+#version 450
+
+// MTT GQA decode pass 2b: weighted V sum with one shared V load per KV head.
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer S { float data_s[]; };
+layout(binding = 1) readonly buffer V { f16vec4 data_v4[]; };
+layout(binding = 2) readonly buffer ST { float data_st[]; };
+layout(binding = 3) writeonly buffer O { vec4 data_o4[]; };
+
+layout(push_constant) uniform parameter {
+    uint KV;
+    uint split_kv;
+    uint k_num;
+    uint qk_ratio;
+    uint v_tok_stride4;
+    uint v_head_stride4;
+} p;
+
+shared f16vec4 vsh[8 * 32];
+shared float psh[8 * 16];
+
+vec4 to_f32(f16vec4 v) {
+    return vec4(float(v.x), float(v.y), float(v.z), float(v.w));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint dvec = tid & 31u;
+    const uint sid = tid >> 5u;
+    const uint kvhead = gl_WorkGroupID.y;
+    const uint head0 = kvhead * p.qk_ratio;
+    const uint split_idx = gl_WorkGroupID.x;
+
+    const float NEG_INF = uintBitsToFloat(0xFF800000u);
+    const uint lh = tid >> 3u;
+    const uint lc = tid & 7u;
+    const float st_max = data_st[(head0 + lh) * 2u + 0u];
+    const float st_inv = data_st[(head0 + lh) * 2u + 1u];
+
+    const uint start = split_idx * p.split_kv;
+    const uint end = min(p.KV, (split_idx + 1u) * p.split_kv);
+    const uint vbase = kvhead * p.v_head_stride4;
+
+    vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
+
+    for (uint j = start; j < end; j += 8u) {
+        const uint ncol = min(8u, end - j);
+        [[unroll]] for (uint it = 0u; it < 2u; ++it) {
+            const uint idx = tid + it * 128u;
+            const uint c = idx >> 5u;
+            const uint dv = idx & 31u;
+            f16vec4 vv = f16vec4(0.0);
+            if (c < ncol) {
+                vv = data_v4[vbase + (j + c) * p.v_tok_stride4 + dv];
+            }
+            vsh[c * 32u + dv] = vv;
+        }
+
+        float pv = 0.0;
+        if (lc < ncol && st_inv > 0.0) {
+            const float sc = data_s[(head0 + lh) * p.KV + j + lc];
+            if (sc > NEG_INF && st_max > NEG_INF) {
+                pv = exp2(sc - st_max) * st_inv;
+            }
+        }
+        psh[lc * 16u + lh] = pv;
+        barrier();
+
+        for (uint c = 0u; c < ncol; ++c) {
+            const vec4 vf = to_f32(vsh[c * 32u + dvec]);
+            o0 = fma(vec4(psh[c * 16u + sid * 4u + 0u]), vf, o0);
+            o1 = fma(vec4(psh[c * 16u + sid * 4u + 1u]), vf, o1);
+            o2 = fma(vec4(psh[c * 16u + sid * 4u + 2u]), vf, o2);
+            o3 = fma(vec4(psh[c * 16u + sid * 4u + 3u]), vf, o3);
+        }
+        barrier();
+    }
+
+    const uint dvec_idx = kvhead * 16u + sid * 4u;
+    const uint stride4 = p.k_num * 32u;
+    const uint obase = (dvec_idx * p.k_num + split_idx) * 32u + dvec;
+    data_o4[obase + 0u * stride4] = o0;
+    data_o4[obase + 1u * stride4] = o1;
+    data_o4[obase + 2u * stride4] = o2;
+    data_o4[obase + 3u * stride4] = o3;
+}

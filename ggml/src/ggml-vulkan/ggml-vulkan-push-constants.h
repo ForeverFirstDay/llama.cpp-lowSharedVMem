@@ -223,6 +223,35 @@ struct vk_flash_attn_push_constants {
 
 static_assert(sizeof(vk_flash_attn_push_constants) <= 128, "sizeof(vk_flash_attn_push_constants) must be <= 128");
 
+struct vk_fa_mtt_gqa_scores_push_constants {
+    uint32_t KV;
+    uint32_t split_kv;
+    uint32_t qk_ratio;
+    uint32_t q_head_stride;
+    uint32_t k_tok_stride4;
+    uint32_t k_head_stride4;
+    uint32_t mask_enable;
+    float    scale_log2e;
+};
+
+struct vk_fa_mtt_gqa_stats_push_constants {
+    uint32_t KV;
+};
+
+struct vk_fa_mtt_gqa_out_push_constants {
+    uint32_t KV;
+    uint32_t split_kv;
+    uint32_t k_num;
+    uint32_t qk_ratio;
+    uint32_t v_tok_stride;
+    uint32_t v_head_stride;
+};
+
+struct vk_fa_mtt_gqa_finalize_push_constants {
+    uint32_t n_head;
+    uint32_t k_num;
+};
+
 struct vk_xe_fa_push_constants {
     uint32_t neq1;
     uint32_t neq2;

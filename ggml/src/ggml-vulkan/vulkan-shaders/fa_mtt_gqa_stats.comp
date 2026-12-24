@@ -1,0 +1,57 @@
+#version 450
+
+// MTT GQA decode pass 2a: per-head softmax max and inverse sum.
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer S { float data_s[]; };
+layout(binding = 1) writeonly buffer ST { float data_st[]; };
+
+layout(push_constant) uniform parameter {
+    uint KV;
+} p;
+
+shared float sh[128];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint head = gl_WorkGroupID.x;
+    const uint base = head * p.KV;
+
+    const float NEG_INF = uintBitsToFloat(0xFF800000u);
+    float mx = NEG_INF;
+    float sum = 0.0;
+    for (uint i = tid; i < p.KV; i += 128u) {
+        const float v = data_s[base + i];
+        if (v > mx) {
+            sum = (mx > NEG_INF) ? sum * exp2(mx - v) : 0.0;
+            sum += 1.0;
+            mx = v;
+        } else if (v > NEG_INF) {
+            sum += exp2(v - mx);
+        }
+    }
+
+    sh[tid] = mx;
+    barrier();
+    if (tid == 0u) {
+        float m = NEG_INF;
+        for (uint i = 0u; i < 128u; ++i) {
+            m = max(m, sh[i]);
+        }
+        sh[0] = m;
+    }
+    barrier();
+    const float gmax = sh[0];
+
+    sh[tid] = (mx > NEG_INF && gmax > NEG_INF) ? sum * exp2(mx - gmax) : 0.0;
+    barrier();
+    if (tid == 0u) {
+        float s = 0.0;
+        for (uint i = 0u; i < 128u; ++i) {
+            s += sh[i];
+        }
+        data_st[head * 2u + 0u] = gmax;
+        data_st[head * 2u + 1u] = (s > 0.0) ? (1.0 / s) : 0.0;
+    }
+}

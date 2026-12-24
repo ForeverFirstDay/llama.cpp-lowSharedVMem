@@ -1,0 +1,96 @@
+#version 450
+
+// MTT GQA decode pass 1: score all query heads of a KV head.
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_subgroup_extended_types_float16 : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer Q { vec4 data_q4[]; };
+layout(binding = 1) readonly buffer K { f16vec4 data_k4[]; };
+layout(binding = 2) readonly buffer M { float16_t data_m[]; };
+layout(binding = 3) writeonly buffer S { float data_s[]; };
+
+layout(push_constant) uniform parameter {
+    uint KV;
+    uint split_kv;
+    uint qk_ratio;
+    uint q_head_stride;   // float elements
+    uint k_tok_stride4;   // f16vec4 elements
+    uint k_head_stride4;  // f16vec4 elements
+    uint mask_enable;
+    float scale_log2e;
+} p;
+
+shared vec4 qsh[8 * 32];
+
+vec4 to_f32(f16vec4 v) {
+    return vec4(float(v.x), float(v.y), float(v.z), float(v.w));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint d_tid = tid & 3u;
+    const uint col_tid = tid >> 2u;
+    const uint head0 = gl_WorkGroupID.y * 8u;
+    const uint kvhead = gl_WorkGroupID.y / (p.qk_ratio / 8u);
+    const uint split_idx = gl_WorkGroupID.x;
+
+    const uint q_stride4 = p.q_head_stride / 4u;
+    for (uint idx = tid; idx < 8u * 32u; idx += 128u) {
+        const uint h = idx >> 5u;
+        const uint v = idx & 31u;
+        qsh[idx] = data_q4[(head0 + h) * q_stride4 + v] * p.scale_log2e;
+    }
+    barrier();
+
+    const uint start = split_idx * p.split_kv;
+    const uint end = min(p.KV, (split_idx + 1u) * p.split_kv);
+    const uint kbase = kvhead * p.k_head_stride4;
+
+    for (uint j = start; j < end; j += 32u) {
+        const uint kv = j + col_tid;
+        const bool valid = kv < end;
+        float r0 = 0.0, r1 = 0.0, r2 = 0.0, r3 = 0.0;
+        float r4 = 0.0, r5 = 0.0, r6 = 0.0, r7 = 0.0;
+        if (valid) {
+            const uint kbase_tok = kbase + kv * p.k_tok_stride4 + d_tid * 8u;
+            [[unroll]] for (uint dc = 0u; dc < 8u; ++dc) {
+                const uint qv = d_tid * 8u + dc;
+                const vec4 kf = to_f32(data_k4[kbase_tok + dc]);
+                r0 += dot(qsh[0u * 32u + qv], kf);
+                r1 += dot(qsh[1u * 32u + qv], kf);
+                r2 += dot(qsh[2u * 32u + qv], kf);
+                r3 += dot(qsh[3u * 32u + qv], kf);
+                r4 += dot(qsh[4u * 32u + qv], kf);
+                r5 += dot(qsh[5u * 32u + qv], kf);
+                r6 += dot(qsh[6u * 32u + qv], kf);
+                r7 += dot(qsh[7u * 32u + qv], kf);
+            }
+        }
+
+        [[unroll]] for (uint s = 2u; s > 0u; s >>= 1u) {
+            r0 += subgroupShuffleXor(r0, s); r1 += subgroupShuffleXor(r1, s);
+            r2 += subgroupShuffleXor(r2, s); r3 += subgroupShuffleXor(r3, s);
+            r4 += subgroupShuffleXor(r4, s); r5 += subgroupShuffleXor(r5, s);
+            r6 += subgroupShuffleXor(r6, s); r7 += subgroupShuffleXor(r7, s);
+        }
+
+        if (d_tid == 0u && valid) {
+            const float mv = p.mask_enable != 0u ? float(data_m[kv]) : 0.0f;
+            const uint o = head0 * p.KV + kv;
+            data_s[o + 0u * p.KV] = r0 + mv;
+            data_s[o + 1u * p.KV] = r1 + mv;
+            data_s[o + 2u * p.KV] = r2 + mv;
+            data_s[o + 3u * p.KV] = r3 + mv;
+            data_s[o + 4u * p.KV] = r4 + mv;
+            data_s[o + 5u * p.KV] = r5 + mv;
+            data_s[o + 6u * p.KV] = r6 + mv;
+            data_s[o + 7u * p.KV] = r7 + mv;
+        }
+    }
+}
