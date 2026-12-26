@@ -4572,7 +4572,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (device->vendor_id == VK_VENDOR_ID_MOORE_THREADS && device->fp16) {
         // MTT GQA decode kernels share K/V loads across query heads.
         ggml_vk_create_pipeline(device, device->pipeline_fa_mtt_scores,   "fa_mtt_gqa_scores",   fa_mtt_gqa_scores_len,   fa_mtt_gqa_scores_data,   "main", 4, sizeof(vk_fa_mtt_gqa_scores_push_constants), {1, 1, 1}, {}, 1, true);
-        ggml_vk_create_pipeline(device, device->pipeline_fa_mtt_stats,    "fa_mtt_gqa_stats",    fa_mtt_gqa_stats_len,    fa_mtt_gqa_stats_data,    "main", 2, sizeof(vk_fa_mtt_gqa_stats_push_constants),  {1, 1, 1}, {}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_mtt_stats,    "fa_mtt_gqa_stats",    fa_mtt_gqa_stats_len,    fa_mtt_gqa_stats_data,    "main", 3, sizeof(vk_fa_mtt_gqa_stats_push_constants),  {1, 1, 1}, {}, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_fa_mtt_out,      "fa_mtt_gqa_out",      fa_mtt_gqa_out_len,      fa_mtt_gqa_out_data,      "main", 4, sizeof(vk_fa_mtt_gqa_out_push_constants),    {1, 1, 1}, {}, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_fa_mtt_finalize, "fa_mtt_gqa_finalize", fa_mtt_gqa_finalize_len, fa_mtt_gqa_finalize_data, "main", 2, sizeof(vk_fa_mtt_gqa_finalize_push_constants), {1, 1, 1}, {}, 1, true);
     }
@@ -12249,8 +12249,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 ggml_vk_sync_buffers(ctx, subctx);
 
                 const vk_fa_mtt_gqa_stats_push_constants pc_stats = { (uint32_t) KV };
+                // scores bound twice: vec4 view for KV % 4 == 0, float view otherwise
                 ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_mtt_stats,
-                                          { scores_buf, stats_buf }, pc_stats,
+                                          { scores_buf, stats_buf, scores_buf }, pc_stats,
                                           { n_head, 1u, 1u });
                 ggml_vk_sync_buffers(ctx, subctx);
 

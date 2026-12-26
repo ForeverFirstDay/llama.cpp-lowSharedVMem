@@ -4,8 +4,9 @@
 
 layout(local_size_x = 128) in;
 
-layout(binding = 0) readonly buffer S { float data_s[]; };
+layout(binding = 0) readonly buffer S4 { vec4  data_s4[]; };
 layout(binding = 1) writeonly buffer ST { float data_st[]; };
+layout(binding = 2) readonly buffer S { float data_s[]; };
 
 layout(push_constant) uniform parameter {
     uint KV;
@@ -16,19 +17,42 @@ shared float sh[128];
 void main() {
     const uint tid = gl_LocalInvocationIndex;
     const uint head = gl_WorkGroupID.x;
-    const uint base = head * p.KV;
-
     const float NEG_INF = uintBitsToFloat(0xFF800000u);
+
     float mx = NEG_INF;
     float sum = 0.0;
-    for (uint i = tid; i < p.KV; i += 128u) {
-        const float v = data_s[base + i];
-        if (v > mx) {
-            sum = (mx > NEG_INF) ? sum * exp2(mx - v) : 0.0;
-            sum += 1.0;
-            mx = v;
-        } else if (v > NEG_INF) {
-            sum += exp2(v - mx);
+    if ((p.KV & 3u) == 0u) {
+        const uint base4 = head * (p.KV >> 2u);
+        const uint nv = p.KV >> 2u;
+        for (uint i = tid; i < nv; i += 128u) {
+            const vec4 v = data_s4[base4 + i];
+            const float m4 = max(max(v.x, v.y), max(v.z, v.w));
+            if (m4 > mx) {
+                const float sc = (mx > NEG_INF) ? exp2(mx - m4) : 0.0;
+                sum = sum * sc;
+                if (v.x > NEG_INF) sum += exp2(v.x - m4);
+                if (v.y > NEG_INF) sum += exp2(v.y - m4);
+                if (v.z > NEG_INF) sum += exp2(v.z - m4);
+                if (v.w > NEG_INF) sum += exp2(v.w - m4);
+                mx = m4;
+            } else if (m4 > NEG_INF) {
+                if (v.x > NEG_INF) sum += exp2(v.x - mx);
+                if (v.y > NEG_INF) sum += exp2(v.y - mx);
+                if (v.z > NEG_INF) sum += exp2(v.z - mx);
+                if (v.w > NEG_INF) sum += exp2(v.w - mx);
+            }
+        }
+    } else {
+        const uint base = head * p.KV;
+        for (uint i = tid; i < p.KV; i += 128u) {
+            const float v = data_s[base + i];
+            if (v > mx) {
+                sum = (mx > NEG_INF) ? sum * exp2(mx - v) : 0.0;
+                sum += 1.0;
+                mx = v;
+            } else if (v > NEG_INF) {
+                sum += exp2(v - mx);
+            }
         }
     }
 
